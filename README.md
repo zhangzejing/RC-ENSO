@@ -28,7 +28,9 @@ Because Reservoir 2 receives Reservoir 1's nonlinear states as inputs, its neuro
 
 ![Out-of-sample Niño3.4 forecast skill (2002–2023)](figs/forecast_skill.png)
 
-DESN (red) achieves the highest out-of-sample Niño3.4 correlation skill among all compared models out to ~16 months lead time — outperforming XRO (black), 3D-Geoformer (blue), dynamical model ensembles (DYN AVG), and a broad suite of operational forecasting systems. The dashed line marks the ACC = 0.5 skill threshold. The target-month heatmaps (bottom row) show that DESN maintains ACC > 0.5 across virtually all initialisation months at leads up to 11–19 months, a region of high skill markedly larger than for the single-layer ESN or minimal-ESN configurations.
+DESN (red) achieves the highest out-of-sample Niño3.4 correlation skill among all compared models out to ~16 months lead time — outperforming XRO (black), 3D-Geoformer (blue), dynamical model ensembles (DYN AVG), and a broad suite of operational forecasting systems. The dashed line marks the ACC = 0.5 skill threshold.
+
+The bottom row (Fig. 2c–e) compares minimal-ESN, ESN and DESN by **target month** and **lead time**. Black dashed diagonals mark ACC > 0.5. Run [train_pred.ipynb](train_pred.ipynb) through Section 7 to evaluate newly trained models, or open [plot_result.ipynb](plot_result.ipynb) to reproduce the published panels from the archived forecasts.
 
 ### Computing Efficiency
 
@@ -41,7 +43,8 @@ DESN offers substantial computational efficiency. It trains in seconds on a stan
 | File | Description |
 |------|-------------|
 | `data/oras5_indices_1958-2025.nc` | ORAS5 reanalysis dataset — 10 monthly climate indices: Niño3.4, WWV, NPMM, SPMM, IOB, TNA, ATL3, IOD, SIOD, SASD |
-| `data/sourcedata/` | Pre-computed results for `plot_result.ipynb` (forecast skill comparisons with other published models) |
+| `data/sourcedata/*_ds_to_plot_end.pickle` | Pre-computed multi-model skill curves for Fig. 2a–b |
+| `data/sourcedata/fig2c_e_nino34.nc` | Monthly Niño3.4 forecasts for three models and their common ORAS5 observations, January 2000 – December 2023. The notebook computes the ACC matrices from these series. |
 
 ## Runtime Reference
 
@@ -63,24 +66,25 @@ Core library module. Import with `from RCENSO import *` and is organized into fi
 
 - **Section 1 — Model Construction**: `Create_New_ESN`, `Create_New_IPESN`, `Create_Online_ESN`, `Create_Deep_ESN`, `get_hyperparameters`, `get_esn_from_hypers` — build single-layer and deep reservoir networks with optional IP (Intrinsic Plasticity) adaptation.
 - **Section 2 — Training & Prediction**: `pack_TS_anualTP`, `get_RCTP`, `TPRC_Forecast_Train_Test_Ensemble`, `TPRC_Train_Ensemble`, `TPRC_Forecast_Ensemble`, `dimension_addition_ensemble_forecast`, `dimension_reduction_ensemble_forecast`, `dimension_addition_xro_forecast`, `dimension_decoupling_xro_forecast` — train ensemble DESN models with temporal-period encoding and run multi-step rolling forecasts; mode attribution experiments.
-- **Section 3 — Analysis**: `ndforecast_skill`, `calculate_ensemble_skill`, `cal_rmse`, `fast_stochastic_ESN_error_growth` — compute Pearson correlation, RMSE, and perturbation error growth as functions of lead time.
-- **Section 4 — Visualization**: `plot_main_skills_with_legend`, `visualize_skill_vs_baseline`, `visualize_skill_comparison_vs_baseline` — publication-quality forecast skill plots.
+- **Section 3 — Analysis**: `ndforecast_skill`, `seasonal_correlation_skill`, `calculate_ensemble_skill`, `cal_rmse`, `fast_stochastic_ESN_error_growth` — compute correlation by lead and target month, RMSE, and perturbation error growth.
+- **Section 4 — Visualization**: `plot_main_skills_with_legend`, `subplots_seasonal_correlation_skill_in_dict`, `visualize_skill_vs_baseline`, `visualize_skill_comparison_vs_baseline` — forecast skill curves, seasonal heatmaps and model comparisons.
 - **Section 5 — Helpers**: `reorder_and_rename_results`, `convert_to_standard_calendar`, `standardize_time_to_month_start` — time-axis utilities and result reordering.
 
 ## Notebooks
 
 ### `train_pred.ipynb` — DESN Training and Forecast Evaluation  *(Fig. 2)*
 
-Trains DESN ensemble models and evaluates out-of-sample Niño3.4 forecast skill against XRO, reproducing the skill curves in **Fig. 2** of the paper.
+Trains RC models and evaluates their out-of-sample Niño3.4 forecasts. The saved example uses one member per architecture. The ten-index models run on CPU by default. Set `RCENSO_BACKEND=cuda` in the GPU environment to use the CUDA backend. The recurrent minimal-ESN runs on CPU.
 
 **Workflow:**
-1. Load ORAS5 dataset; split into train (`1958–1999`) and test (`2003–2025`) sets.
+1. Load ORAS5 and split into training (1958–1999) and test (January 2003 – September 2025) sets.
 2. Configure two DESN architectures: single-layer `DESN(n_l=1)` (20 000 units, IP reservoir) and two-layer `DESN(n_l=2)` (20 000 + 12 000 units).
 3. Train `nmembers` independent ensemble members per architecture via `TPRC_Forecast_Train_Test_Ensemble`; average across both architectures for the final DESN prediction.
 4. Train XRO benchmark (`ac_order=2`, nonlinear terms on Niño3.4 and IOD); generate deterministic reforecasts.
-5. Compute and plot Pearson correlation vs. lead time for Niño3.4 (and all other modes).
+5. Compute correlation and RMSE for all ten modes and plot the DESN and XRO Niño3.4 skill curves.
+6. In Section 7, train a Niño3.4-only minimal-ESN with `tp_order=0`. Compare it with the single-layer ESN and the combined DESN forecast from Section 4 over the same test months.
 
-**Output:** Out-of-sample Niño3.4 forecast skill curves for DESN and XRO (Fig. 2).
+**Seasonal skill.** At each lead, align the forecast with its verifying observation, apply a trailing three-month mean to both series, then compute Pearson correlation across years for each target month. The three heatmaps share a colour scale. Each `seasonal_acc` array has 12 rows (January–December) and 22 columns (leads 0–21 months). Lead zero represents initialization and has ACC = 1 by convention. For example, `seasonal_acc['DESN'][5, 10]` gives the June ACC at a ten-month lead.
 
 ### `mode_decoupling.ipynb` — Mode Decoupling Experiment  *(Fig. 3a–b)*
 
@@ -123,22 +127,21 @@ NOTE: The runtime cost is relatively long to other notebook (see Sec **Runtime R
 
 ### `plot_result.ipynb` — Benchmark Comparison  *(Fig. 2)*
 
-Plots DESN forecast skill against a broad set of published dynamical and statistical models using pre-computed results, reproducing the multi-model skill panels of **Fig. 2** in the paper.
+Reproduces **Fig. 2a–e** from the bundled data without retraining.
 
 **Workflow:**
 1. Load `fs_ds_to_plot_end.pickle` (out-of-sample, 2002–2023) and `rfs_ds_to_plot_end.pickle` (in-sample reforecast, 1979–2023) from `data/sourcedata/`.
 2. Plot Niño3.4 Pearson correlation vs. lead time for all models using `plot_main_skills_with_legend`.
-
-**Output:** Multi-model out-of-sample and in-sample Niño3.4 skill comparison figures (Fig. 2a–b).
+3. Load `fig2c_e_nino34.nc` and run the same seasonal evaluation as in `train_pred.ipynb` on the archived 2000–2023 forecasts for minimal-ESN (c), ESN (d) and DESN (e).
 
 ### Typical Run Order
 
 ```
-train_pred.ipynb        # DESN vs XRO skill evaluation  → Fig. 2
+train_pred.ipynb        # training, DESN vs XRO and seasonal RC skill → Fig. 2
 mode_decoupling.ipynb   # leave-one-out mode decoupling → Fig. 3a–b
 mode_addition.ipynb     # one-mode-addition experiment  → Fig. 3c–d
 error_growth.ipynb      # DESN perturbation error growth → Fig. 4b
-plot_result.ipynb       # multi-model benchmark (pre-computed data) → Fig. 2
+plot_result.ipynb       # archived skill curves and seasonal heatmaps → Fig. 2a–e
 ```
 
 ## GPU training

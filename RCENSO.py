@@ -6,6 +6,7 @@ from tqdm import tqdm
 from datetime import datetime
 import cftime
 import matplotlib.pyplot as plt
+from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.lines import Line2D
 from matplotlib.ticker import MultipleLocator
 
@@ -499,7 +500,7 @@ def get_RCTP(TS, steps=22, omega=2*np.pi/12, order=3, bias=0):
     omega : float
         Base angular frequency. Default 2π/12.
     order : int
-        Number of harmonics. Default 3.
+        Number of harmonics. Use 0 for a model without calendar inputs.
     bias : float
         Constant offset added to each sinusoidal feature. Default 0.
 
@@ -508,6 +509,8 @@ def get_RCTP(TS, steps=22, omega=2*np.pi/12, order=3, bias=0):
     TP : np.ndarray, shape (T + steps, 2*order)
         Temporal-period feature matrix spanning [0, T + steps).
     """
+    if order == 0:
+        return np.empty((len(TS) + steps, 0))
     t = np.linspace(0, TS.shape[0] - 1 + steps, TS.shape[0] + steps, dtype=int)
     for i in range(1, order + 1):
         sint = (bias + np.sin(i * omega * t)).reshape(-1, 1)
@@ -521,7 +524,8 @@ def get_RCTP(TS, steps=22, omega=2*np.pi/12, order=3, bias=0):
 
 def TPRC_Forecast_Train_Test_Ensemble(
     TS, tl, wl=0, steps=22, dl=0, hypers=None,
-    nmember=10, isReforecast=False, noise_ini=0.0, backend='cpu', batch_size=2
+    nmember=10, isReforecast=False, noise_ini=0.0, backend='cpu', batch_size=2,
+    tp_order=2
 ):
     """Train an ESN ensemble and run multi-step rolling forecasts in one call.
 
@@ -552,6 +556,9 @@ def TPRC_Forecast_Train_Test_Ensemble(
     noise_ini : float
         Standard deviation of Gaussian noise added to the initial state
         at each forecast step (> 0 enables stochastic perturbation).
+    tp_order : int
+        Number of calendar harmonics. Default 2 (annual and semi-annual).
+        Set to 0 for the Niño3.4-only minimal ESN in Fig. 2c.
 
     Returns
     -------
@@ -563,7 +570,6 @@ def TPRC_Forecast_Train_Test_Ensemble(
         Full predictions from all ensemble members.
     """
     tp_omega = 2 * np.pi / 12
-    tp_order = 2
     tp_bias = 0
 
     TP = get_RCTP(TS, steps=steps, omega=tp_omega, order=tp_order, bias=tp_bias)
@@ -574,7 +580,7 @@ def TPRC_Forecast_Train_Test_Ensemble(
     if backend == 'cuda':
         if noise_ini != 0:
             raise ValueError('CUDA deterministic forecasts require noise_ini=0')
-        models, _ = TPRC_Train_Ensemble(TS, tl, dl, hypers, nmember,
+        models, _ = TPRC_Train_Ensemble(TS, tl, dl, hypers, nmember, tp_order=tp_order,
                                       backend=backend, batch_size=batch_size)
         from RCENSO_gpu import forecast_members
         start, stop = (dl, tl) if isReforecast else (tl + wl, len(TS))
@@ -1156,6 +1162,16 @@ def dimension_decoupling_xro_forecast(ds, tl, xro_model,
 # Section 3 — Analysis
 # =============================================================================
 
+def _aligned_forecast(Ypred, Ytest, lead, showdim, ismv3, wl=0):
+    """Pair each positive-lead forecast with its verifying observation."""
+    observation = Ytest[wl + lead:, showdim]
+    prediction = Ypred[wl:-lead, showdim, lead]
+    if ismv3:
+        observation = pd.Series(observation).rolling(3, min_periods=1).mean().values
+        prediction = pd.Series(prediction).rolling(3, min_periods=1).mean().values
+    return observation, prediction
+
+
 def ndforecast_skill(Ypred, Ytest, showdim=0, ismv3=True, wl=12, plot=False):
     """Compute Pearson correlation and RMSE of a multi-step forecast.
 
@@ -1172,7 +1188,7 @@ def ndforecast_skill(Ypred, Ytest, showdim=0, ismv3=True, wl=12, plot=False):
     showdim : int
         Variable index (column of Ytest) to evaluate. Default 0 (Niño3.4).
     ismv3 : bool
-        If True, apply a 3-month centred rolling mean before computing
+        If True, apply a trailing 3-month mean before computing
         correlation and RMSE. Default True.
     wl : int
         Number of initial time steps to exclude from skill calculation
@@ -1194,15 +1210,8 @@ def ndforecast_skill(Ypred, Ytest, showdim=0, ismv3=True, wl=12, plot=False):
     rmse[0] = 0
 
     for lead_time in range(1, steps):
-        if ismv3:
-            observation = (pd.Series(Ytest[lead_time + wl:, showdim])
-                           .rolling(window=3, min_periods=1).mean().values)
-            prediction = (pd.Series(Ypred[wl:-lead_time, showdim, lead_time])
-                          .rolling(window=3, min_periods=1).mean().values)
-        else:
-            observation = Ytest[lead_time + wl:, showdim]
-            prediction = Ypred[wl:-lead_time, showdim, lead_time]
-
+        observation, prediction = _aligned_forecast(
+            Ypred, Ytest, lead_time, showdim, ismv3, wl)
         R[lead_time] = np.corrcoef(observation, prediction)[0, 1]
         rmse[lead_time] = np.sqrt(np.mean((observation - prediction) ** 2))
 
@@ -1220,6 +1229,37 @@ def ndforecast_skill(Ypred, Ytest, showdim=0, ismv3=True, wl=12, plot=False):
         plt.show()
 
     return R, rmse
+
+
+def seasonal_correlation_skill(Ypred, Ytest, showdim=0, ismv3=True, start_month=1):
+    """Return ACC by target month (January to December) and lead in months.
+
+    Ypred has shape (time, variable, lead) and Ytest has shape (time, variable).
+    Both start in the same calendar month (start_month=1 for January) and
+    contain consecutive months. Column zero is the initialization (ACC=1 by
+    convention). For each positive lead, apply the optional trailing 3-month
+    mean before grouping by the verifying month, as in Fig. 2c–e. Undefined
+    correlations (constant series or fewer than two pairs) remain NaN.
+    """
+    if (Ypred.ndim != 3 or Ytest.ndim != 2 or len(Ypred) != len(Ytest)
+            or not Ypred.shape[-1]):
+        raise ValueError("Expected aligned (time, variable, lead) forecasts and "
+                         "(time, variable) observations")
+    if start_month not in range(1, 13):
+        raise ValueError("start_month must be between 1 and 12")
+
+    months = (np.arange(len(Ytest)) + start_month - 1) % 12
+    acc = np.full((12, Ypred.shape[2]), np.nan)
+    acc[:, 0] = 1.0
+    for lead in range(1, Ypred.shape[2]):
+        obs, pred = _aligned_forecast(Ypred, Ytest, lead, showdim, ismv3)
+        valid = np.isfinite(obs) & np.isfinite(pred)
+        for month in range(12):
+            mask = (months[lead:] == month) & valid
+            x, y = obs[mask], pred[mask]
+            if len(x) >= 2 and np.ptp(x) > 0 and np.ptp(y) > 0:
+                acc[month, lead] = np.corrcoef(x, y)[0, 1]
+    return acc
 
 
 def calculate_ensemble_skill(results, Ytest, results_mean=None, wl=0,
@@ -1426,6 +1466,57 @@ def fast_stochastic_ESN_error_growth(
 # =============================================================================
 # Section 4 — Visualization
 # =============================================================================
+
+def subplots_seasonal_correlation_skill_in_dict(
+    Ypred_sim_all, Ytest, steps=None, isMv3=True, figsize=(12, 3),
+    sim_mean=False, title=None, *, showdim=0, start_month=1
+):
+    """Plot Fig. 2c–e and return a (12, steps) ACC array for each model.
+
+    Map panel titles to (time, variable, lead) forecasts in plotting order.
+    For (member, time, variable, lead) arrays, set sim_mean=True to average
+    members before scoring. By default use all leads, including lead zero.
+    Black dashed diagonals mark ACC > 0.5. The colour scale starts at zero,
+    but the returned matrices retain negative correlations.
+    """
+    if not Ypred_sim_all:
+        raise ValueError("Provide at least one forecast")
+    scores = {}
+    for name, pred in Ypred_sim_all.items():
+        pred = np.asarray(pred)
+        if sim_mean:
+            pred = pred.mean(axis=0)
+        if steps is None:
+            steps = pred.shape[-1]
+        if not 1 <= steps <= pred.shape[-1]:
+            raise ValueError(f"{name} does not have {steps} lead columns")
+        scores[name] = seasonal_correlation_skill(
+            pred[..., :steps], Ytest, showdim, isMv3, start_month)
+
+    cmap = LinearSegmentedColormap.from_list(
+        "red_coolwarm", plt.cm.coolwarm(np.linspace(0.5, 1, 256)))
+    fig, axes = plt.subplots(1, len(scores), figsize=figsize, sharey=True,
+                             squeeze=False, layout="constrained")
+    for ax, (name, acc) in zip(axes[0], scores.items()):
+        im = ax.imshow(acc, aspect="auto", origin="lower", interpolation="nearest",
+                       cmap=cmap, vmin=0, vmax=1)
+        rows, cols = np.where(acc > 0.5)
+        ax.plot([cols - 0.5, cols + 0.5], [rows - 0.5, rows + 0.5],
+                color="black", linewidth=1, linestyle="--")
+        ax.set_title(name, fontsize=12)
+        ax.set_xticks(np.arange(0, steps, 5))
+        ax.set_xlabel("Lead time (months)")
+
+    months = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+    axes[0, 0].set_yticks(range(12), months)
+    axes[0, 0].set_ylabel("Target month")
+    fig.colorbar(im, ax=axes[0], extend="min", ticks=np.linspace(0, 1, 6),
+                 format="%g", pad=0.02)
+    if title:
+        fig.suptitle(title)
+    plt.show()
+    return scores
+
 
 def plot_main_skills_with_legend(skill_dict: dict, styles: dict = None,
                                  skill_name='Skill', title=None,
